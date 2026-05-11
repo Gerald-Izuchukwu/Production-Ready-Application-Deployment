@@ -1,0 +1,34 @@
+# Terraform
+terraform/backend/terraform.tfvars
+terraform/backend/*.tfstate
+terraform/backend/.terraform/
+terraform/backend/.terraform.lock.hcl
+
+terraform/infrastructure/.terraform/
+terraform/infrastructure/*.tfstate
+terraform/infrastructure/*.tfstate.backup
+terraform/infrastructure/*.tfvars
+terraform/infrastructure/.terraform.lock.hcl
+terraform/infrastructure/terraform.tfplan
+
+# Node
+app/node_modules/
+app/coverage/
+app/npm-debug.log*
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# SSH keys
+*.pem
+*.key
+
+# IDE
+.vscode/
+.idea/

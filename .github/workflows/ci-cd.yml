@@ -1,0 +1,242 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPO_NAME: devops-challenge
+  APP_PORT: 3000
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 1: Test
+  # ─────────────────────────────────────────────────────────────────────────────
+  test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Run tests
+        working-directory: app
+        run: npm run test:ci
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: app/coverage/
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 2: Build & Push Docker image to ECR (main branch only)
+  # ─────────────────────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      ecr_registry: ${{ steps.login-ecr.outputs.registry }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Generate image tag
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::8}"
+          IMAGE_TAG="${SHORT_SHA}"
+          echo "image_tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+          echo "Image tag: ${IMAGE_TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          push: true
+          target: production
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.image_tag }}
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:${{ steps.meta.outputs.image_tag }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '0'   # Don't fail build, just report
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Job 3: Deploy to EC2
+  # ─────────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key.pem
+          chmod 600 ~/.ssh/deploy_key.pem
+          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Deploy to EC2
+        env:
+          ECR_REGISTRY: ${{ needs.build-and-push.outputs.ecr_registry }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+        run: |
+          ssh -i ~/.ssh/deploy_key.pem \
+            -o StrictHostKeyChecking=no \
+            -o ConnectTimeout=30 \
+            ec2-user@${{ secrets.EC2_HOST }} \
+            "bash -s" <<DEPLOY_SCRIPT
+              set -euo pipefail
+
+              echo "=== Starting deployment of tag: ${IMAGE_TAG} ==="
+
+              # Authenticate to ECR
+              aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+                docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+              # Pull new image
+              echo "Pulling image: ${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:${IMAGE_TAG}"
+              docker pull "${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:${IMAGE_TAG}"
+              docker tag "${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:${IMAGE_TAG}" \
+                         "${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:latest"
+
+              # Update systemd environment and restart service
+              sudo sed -i "s|image>.*|image>${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:${IMAGE_TAG}|" \
+                /etc/systemd/system/app.service || true
+
+              sudo docker stop devops-app 2>/dev/null || true
+              sudo docker rm devops-app 2>/dev/null || true
+
+              sudo docker run -d \
+                --name devops-app \
+                --restart unless-stopped \
+                -p ${{ env.APP_PORT }}:3000 \
+                -e NODE_ENV=production \
+                -e APP_VERSION=${IMAGE_TAG} \
+                --log-driver=awslogs \
+                --log-opt awslogs-region=${{ env.AWS_REGION }} \
+                --log-opt awslogs-group=/devops-challenge/production/app \
+                --log-opt awslogs-stream=docker/devops-app \
+                "${ECR_REGISTRY}/${{ env.ECR_REPO_NAME }}:${IMAGE_TAG}"
+
+              echo "=== Waiting for container to be healthy ==="
+              sleep 15
+
+              # Health check
+              for i in {1..5}; do
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:${{ env.APP_PORT }}/health || echo "000")
+                if [ "$STATUS" = "200" ]; then
+                  echo "✅ Health check passed (attempt $i)"
+                  break
+                fi
+                echo "⏳ Health check attempt $i failed (HTTP $STATUS), retrying in 10s..."
+                sleep 10
+                if [ "$i" = "5" ]; then
+                  echo "❌ Health check failed after 5 attempts"
+                  docker logs devops-app --tail 50
+                  exit 1
+                fi
+              done
+
+              # Clean up old images
+              docker image prune -f
+              echo "=== Deployment complete ==="
+          DEPLOY_SCRIPT
+
+      - name: Verify deployment
+        run: |
+          sleep 5
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            http://${{ secrets.EC2_HOST }}:${{ env.APP_PORT }}/health || echo "000")
+          
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "✅ Deployment verified - application is healthy"
+          else
+            echo "❌ Deployment verification failed (HTTP $HTTP_STATUS)"
+            exit 1
+          fi
+
+      - name: Log deployment to CloudWatch
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          aws logs create-log-group \
+            --log-group-name /devops-challenge/production/deployments 2>/dev/null || true
+          
+          aws logs create-log-stream \
+            --log-group-name /devops-challenge/production/deployments \
+            --log-stream-name "github-actions" 2>/dev/null || true
+          
+          TIMESTAMP=$(date +%s%3N)
+          MESSAGE="{\"status\":\"${STATUS}\",\"tag\":\"${{ needs.build-and-push.outputs.image_tag }}\",\"actor\":\"${{ github.actor }}\",\"commit\":\"${{ github.sha }}\"}"
+          
+          aws logs put-log-events \
+            --log-group-name /devops-challenge/production/deployments \
+            --log-stream-name "github-actions" \
+            --log-events "[{\"timestamp\":${TIMESTAMP},\"message\":\"${MESSAGE}\"}]" || true
